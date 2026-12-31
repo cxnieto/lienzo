@@ -5,7 +5,7 @@ import { drawn } from '../engine/doc'
 import { fonts } from '../engine/draw'
 import { writeImage, writeProject, writePsd, type Format } from '../engine/files'
 import { Pixels } from '../engine/pixels'
-import { keep, last, type Kept } from '../store'
+import { forget, keep, load, recents, type Recent } from '../store'
 import { language, switchLanguage, t } from '../text'
 import { Canvas } from './Canvas'
 import { Button, Dialog, Select, Slider, Swatch } from './controls'
@@ -28,6 +28,8 @@ function download(blob: Blob, name: string) {
 }
 
 const editor = new Editor()
+/** Writes wait for each other, and the start page waits for them. */
+let writing = Promise.resolve()
 const frames: [string, string][] = ([[1, 1], [4, 5], [3, 2], [16, 9], [9, 16]] as const).map(([a, b]) => [String(a / b), `${a}:${b}`])
 const sizes = { square: [1080, 1080], story: [1080, 1920], wide: [1280, 720], page: [2480, 3508] } as const
 
@@ -63,7 +65,7 @@ export function App() {
 
   useEffect(() => {
     const key = (ev: KeyboardEvent) => {
-      if (!e.doc || document.querySelector('dialog[open]')) return
+      if (!e.doc || e.busy || document.querySelector('dialog[open]')) return
       const typing = (ev.target as HTMLElement).closest('input:not([type=range]):not([type=checkbox]), textarea, select')
       const k = ev.key.toLowerCase()
       if (ev.key === 'Escape') { if (e.crop) { e.crop = null; e.tool = 'move'; e.tell() } else if (typing) (ev.target as HTMLElement).blur(); else e.none(); return }
@@ -112,21 +114,36 @@ export function App() {
     return () => { window.removeEventListener('keydown', key); window.removeEventListener('paste', paste) }
   }, [e, save, copyOut])
 
-  // Every finished change is kept on this device, a moment later.
-  const kept = doc && e.steps.length ? `${e.steps.length} ${e.at} ${e.steps[e.at - 1]?.label}` : ''
+  // Every finished change is kept on this device: a moment later, or at once when the page is left.
   useEffect(() => {
-    if (!kept) return
-    const timer = setTimeout(async () => {
-      try {
-        const s = await e.save()
-        const d = e.doc
-        if (!s || !d) return
-        await keep({ ...s, at: Date.now(), name: d.name, thumb: await writeImage(e.flat(), 'jpeg', 0.8, Math.min(320, d.w)) })
-        setStatus('saved')
-      } catch (x) { console.error(x); setStatus('notSaved') }
-    }, 1500)
+    e.onLeave = () => {
+      const d = e.doc
+      if (!d || e.stored === e.changes) return
+      const { key, changes } = e
+      e.stored = changes
+      const work = Promise.all([e.save(), writeImage(e.flat(), 'jpeg', 0.8, Math.min(320, d.w))])
+      writing = writing.then(async () => {
+        try {
+          const [s, thumb] = await work
+          await keep(key, { ...s!, at: Date.now(), name: d.name, thumb })
+          setStatus('saved')
+        } catch (x) { console.error(x); if (e.key === key) e.stored = -1; setStatus('notSaved') }
+      })
+    }
+    const hide = () => { if (document.visibilityState === 'hidden' && !e.busy) e.onLeave() }
+    const close = (ev: BeforeUnloadEvent) => { if (e.doc && e.stored !== e.changes) { e.onLeave(); ev.preventDefault() } }
+    document.addEventListener('visibilitychange', hide)
+    window.addEventListener('beforeunload', close)
+    // Installed as an app, the files that are opened with it arrive here.
+    ;(window as { launchQueue?: { setConsumer: (f: (p: { files: { getFile: () => Promise<File> }[] }) => void) => void } }).launchQueue?.setConsumer(async p => { if (p.files.length) await e.open(await Promise.all(p.files.map(f => f.getFile()))) })
+    return () => { document.removeEventListener('visibilitychange', hide); window.removeEventListener('beforeunload', close) }
+  }, [e])
+  useEffect(() => {
+    if (!doc || e.stored === e.changes) return
+    const wait = () => { if (e.busy) timer = window.setTimeout(wait, 500); else e.onLeave() }
+    let timer = window.setTimeout(wait, 1500)
     return () => clearTimeout(timer)
-  }, [e, kept])
+  }, [e, doc && `${e.key} ${e.changes}`])
 
   useEffect(() => {
     if (!e.note) return
@@ -141,8 +158,8 @@ export function App() {
     <div className={`app ${doc ? '' : 'home'} ${side ? 'with-side' : ''}`} onDragOver={ev => { if (ev.dataTransfer.types.includes('Files')) { ev.preventDefault(); setDropping(true) } }} onDragLeave={ev => { if (!ev.relatedTarget) setDropping(false) }} onDrop={drop}>
       <input ref={picker} type="file" hidden multiple accept="image/*,.psd,.lienzo" onChange={ev => { const f = [...(ev.target.files ?? [])]; ev.target.value = ''; if (f.length) void e.open(f, asLayer.current) }} />
       {doc && <header className="top">
-        <button type="button" className="brand" title={t.start} aria-label={t.start} onClick={() => { e.doc = null; e.tell() }}><Logo /></button>
-        <input className="title" aria-label={t.file} value={doc.name} onChange={ev => { e.preview({ ...doc, name: ev.target.value }) }} />
+        <button type="button" className="brand" title={t.start} aria-label={t.start} onClick={() => e.leave()}><Logo /></button>
+        <input className="title" aria-label={t.file} value={doc.name} onChange={ev => e.rename(ev.target.value)} />
         <span className="status">{status && t[status]}</span>
         <span className="gap" />
         <Button icon="undo" label={`${t.undo} (Ctrl+Z)`} disabled={!e.at} onClick={e.undo} />
@@ -152,7 +169,7 @@ export function App() {
         <Button icon="panels" label={t.panels} on={side} onClick={() => setSide(s => !s)} />
         <button type="button" className="primary" onClick={() => setDialog('export')}>{t.exportIt}</button>
       </header>}
-      {doc && <nav className="rail" aria-label={t.file}>{rail.map((group, i) => <div key={i}>{group.map(([id, k]) => <Button key={id} icon={id} label={`${t.tools[id]} (${k})`} on={e.tool === id} onClick={() => pickTool(e, id)} />)}</div>)}<Colors e={e} /></nav>}
+      {doc && <nav className="rail" inert={!!e.busy} aria-label={t.file}>{rail.map((group, i) => <div key={i}>{group.map(([id, k]) => <Button key={id} icon={id} label={`${t.tools[id]} (${k})`} on={e.tool === id} onClick={() => pickTool(e, id)} />)}</div>)}<Colors e={e} /></nav>}
       <main>
         {doc && <Options e={e} words={words} />}
         <Canvas e={e} onText={focusText} />
@@ -162,7 +179,7 @@ export function App() {
         {e.busy && <div className="busy" role="status"><i />{e.busy}</div>}
         <div aria-live="polite">{e.note && <p className={`note ${e.note.bad ? 'bad' : ''}`} key={e.note.id}>{e.note.text}</p>}</div>
       </main>
-      {doc && side && <aside>
+      {doc && side && <aside inert={!!e.busy}>
         <div className="tabs" role="tablist">{(['adjust', 'layers', 'history'] as const).map(x => <button key={x} type="button" role="tab" aria-selected={tab === x} onClick={() => setTab(x)}>{t[`${x}Tab`]}</button>)}</div>
         {tab === 'adjust' ? <AdjustPanel e={e} /> : tab === 'layers' ? <LayersPanel e={e} /> : <HistoryPanel e={e} />}
       </aside>}
@@ -337,8 +354,19 @@ function Help({ onClose }: { onClose: () => void }) {
 }
 
 function Home({ e, ask }: { e: Editor; ask: () => void }) {
-  const [kept, setKept] = useState<Kept & { url?: string }>()
-  useEffect(() => { let url = ''; last().then(k => { if (k) { if (k.thumb) url = URL.createObjectURL(k.thumb); setKept({ ...k, url }) } }).catch(() => {}); return () => { if (url) URL.revokeObjectURL(url) } }, [])
+  const [works, setWorks] = useState<(Recent & { url: string })[]>([])
+  const urls = useRef<string[]>([])
+  const read = useCallback(async () => {
+    await writing
+    const list = await recents().catch(() => [])
+    for (const u of urls.current) URL.revokeObjectURL(u)
+    const shown = list.map(r => ({ ...r, url: r.thumb ? URL.createObjectURL(r.thumb) : '' }))
+    urls.current = shown.map(r => r.url).filter(Boolean)
+    setWorks(shown)
+  }, [])
+  useEffect(() => { void read(); return () => { for (const u of urls.current) URL.revokeObjectURL(u) } }, [read])
+  const again = (r: Recent) => void e.restore(r.key, () => load(r.key))
+  const [latest, ...older] = works
   const sample = async (name: string, file: string) => { const b = await (await fetch(`samples/${file}`)).blob(); await e.open([new File([b], `${name}.${file.split('.').pop()}`, { type: b.type })]) }
   return (
     <div className="start">
@@ -350,7 +378,8 @@ function Home({ e, ask }: { e: Editor; ask: () => void }) {
         <p className="small">{t.orDrop}</p>
       </section>
       <section className="ways">
-        {kept && <button type="button" className="last" onClick={() => void e.restore(kept)}>{kept.url && <img src={kept.url} alt="" />}<span><b>{t.continueLast}</b>{kept.name}</span></button>}
+        {latest && <button type="button" className="last" onClick={() => again(latest)}>{latest.url && <img src={latest.url} alt="" />}<span><b>{t.continueLast}</b>{latest.name}</span></button>}
+        {older.length > 0 && <div><h2>{t.recents}</h2><ul className="works">{older.map(r => <li key={r.key}><button type="button" onClick={() => again(r)}>{r.url && <img src={r.url} alt="" />}<span>{r.name}</span></button><Button icon="close" label={t.forgetWork(r.name)} onClick={() => { if (confirm(t.sureWork(r.name))) void forget(r.key).then(read) }} /></li>)}</ul></div>}
         <div><h2>{t.trySample}</h2><div className="samples">{([['cat', 'cat.jpg'], ['coffee', 'coffee.jpg'], ['game', 'moplight.webp']] as const).map(([k, f]) => <button key={k} type="button" onClick={() => void sample(t.samples[k], f)}><img src={`samples/${f}`} alt="" />{t.samples[k]}</button>)}</div></div>
         <div><h2>{t.blank}</h2><div className="sizes">{(Object.keys(sizes) as (keyof typeof sizes)[]).map(k => <button key={k} type="button" onClick={() => e.blank(...(sizes[k] as unknown as [number, number]), '#ffffff')}><i style={{ aspectRatio: sizes[k].join('/') }} />{t.sizes[k]}<small>{sizes[k].join(' × ')}</small></button>)}</div></div>
       </section>

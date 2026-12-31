@@ -73,7 +73,9 @@ export function Canvas({ e, onText }: { e: Editor; onText: () => void }) {
     const key = (ev: KeyboardEvent) => { if (ev.code === 'Space' && !(ev.target as HTMLElement).closest('input, textarea, select, button')) { setSpace(ev.type === 'keydown'); ev.preventDefault() } }
     window.addEventListener('keydown', key)
     window.addEventListener('keyup', key)
-    return () => { measure.disconnect(); cancelAnimationFrame(asked); clearTimeout(last); window.removeEventListener('keydown', key); window.removeEventListener('keyup', key); el.parentElement?.removeEventListener('wheel', wheel) }
+    const away = () => setSpace(false)
+    window.addEventListener('blur', away)
+    return () => { measure.disconnect(); cancelAnimationFrame(asked); clearTimeout(last); window.removeEventListener('keydown', key); window.removeEventListener('keyup', key); window.removeEventListener('blur', away); el.parentElement?.removeEventListener('wheel', wheel) }
   }, [e])
 
   const { view, doc } = e

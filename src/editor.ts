@@ -40,6 +40,13 @@ export class Editor {
   shade: Pixels | null = null
   original: Doc | null = null
   version = 0
+  /** Which of the works kept on this device is open. */
+  key = ''
+  /** Goes up with every change worth keeping; `stored` is how far the copy on this device goes. */
+  changes = 0
+  stored = 0
+  /** Called while the work that is about to close is still here. */
+  onLeave: () => void = () => {}
   /** The view follows the window until the person moves it. */
   follows = true
   private kept: Doc | null = null
@@ -66,7 +73,10 @@ export class Editor {
 
   // Opening
 
-  start(doc: Doc) {
+  start(doc: Doc, key: string = crypto.randomUUID()) {
+    this.onLeave()
+    this.key = key
+    this.changes = this.stored = 0
     this.doc = this.kept = this.original = doc
     this.picked = this.keptPicked = null
     this.steps = []
@@ -78,6 +88,21 @@ export class Editor {
     this.painted++
     this.tell()
     this.fitView()
+  }
+
+  leave() {
+    if (this.busy) return
+    this.onLeave()
+    this.doc = this.kept = null
+    this.tell()
+  }
+
+  rename(name: string) {
+    if (!this.doc || !this.kept) return
+    this.doc = { ...this.doc, name }
+    this.kept = { ...this.kept, name }
+    this.changes++
+    this.tell()
   }
 
   blank(w: number, h: number, color: string | null) {
@@ -131,6 +156,7 @@ export class Editor {
     this.kept = after
     this.keptPicked = this.picked
     if (before.layers !== after.layers || patches.length) this.painted++
+    this.changes++
     this.tell()
   }
 
@@ -140,12 +166,15 @@ export class Editor {
   redo = () => this.go(this.at + 1)
 
   go(to: number) {
-    if (to < 0 || to > this.steps.length || !this.doc) return
+    // Work in progress ends on top of the document it started from.
+    if (to < 0 || to > this.steps.length || !this.doc || this.busy) return
+    const { name } = this.doc
     while (this.at > to) { const s = this.steps[--this.at]; for (const p of [...s.patches].reverse()) p.px.write(p.rect, p.before); this.doc = s.before; this.picked = s.pickedBefore }
     while (this.at < to) { const s = this.steps[this.at++]; for (const p of s.patches) p.px.write(p.rect, p.after); this.doc = s.after; this.picked = s.pickedAfter }
-    this.kept = this.doc
+    this.kept = this.doc = { ...this.doc, name }
     this.keptPicked = this.picked
     this.painted++
+    this.changes++
     this.onMask = this.onMask && !!this.active?.mask
     this.shade = this.onMask ? this.shadeNow() : null
     this.tell()
@@ -722,7 +751,13 @@ export class Editor {
   // Keeping the work
 
   async save(): Promise<Saved | null> { return this.doc && pack(this.doc) }
-  async restore(s: Saved) { await this.during(t.opening, async () => this.start(await unpack(s))) }
+  async restore(key: string, find: () => Promise<Saved | undefined>) {
+    await this.during(t.opening, async () => {
+      const s = await find()
+      if (!s) throw new Error(t.gone)
+      this.start(await unpack(s), key)
+    })
+  }
 }
 
 export const boxOf = (a: [number, number], b: [number, number], square = false): Rect => {

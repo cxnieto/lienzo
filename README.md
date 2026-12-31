@@ -13,7 +13,8 @@ A photo editor for the browser: layers, masks, retouching, Photoshop files, and 
 - **Cut out an object** by drawing a box around it.
 - **Light, color, curves, black and white, blur, sharpen, grain** and 11 looks.
 - Brush, eraser, clone, fill, gradient, wand, lasso, crop and straighten. Photoshop's usual shortcuts.
-- Opens JPG, PNG, WebP and PSD. Saves JPG, PNG, WebP, PSD and its own `.lienzo` project.
+- Opens JPG, PNG, WebP and PSD. Saves JPG, PNG, WebP, PSD and its own `.lienzo` project. Installed as an app, it opens them from the system too.
+- **Nothing to save by hand.** The last eight works stay on the device and wait on the start page, also when the tab is closed right after a change.
 
 ## Run it
 
